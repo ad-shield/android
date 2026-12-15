@@ -1,4 +1,3 @@
-import com.android.build.gradle.LibraryExtension
 import com.android.tools.r8.CompilationFailedException
 import com.android.tools.r8.CompilationMode
 import com.android.tools.r8.Diagnostic
@@ -20,12 +19,26 @@ import javax.tools.ToolProvider
 import org.gradle.api.attributes.Attribute
 
 buildscript {
+    val r8Jar =
+        java.io.File(
+            rootProject.buildscript.classLoader
+                .loadClass("com.android.tools.r8.R8")
+                .protectionDomain
+                .codeSource
+                .location
+                .toURI(),
+        )
     dependencies {
-        classpath(files(rootProject.buildscript.configurations.getByName("classpath")))
+        classpath(files(r8Jar))
     }
 }
 
-val sizeAndroidExtension = extensions.getByType<LibraryExtension>()
+val androidBootClasspathProvider =
+    providers.provider {
+        val androidExt = extensions.getByName("android")
+        @Suppress("UNCHECKED_CAST")
+        androidExt.javaClass.getMethod("getBootClasspath").invoke(androidExt) as List<File>
+    }
 
 private data class DexHeaderMetrics(
     val rawBytes: Int,
@@ -401,7 +414,7 @@ val measureDetectionSdkSize by tasks.registering {
             compileClassJars.get().files
                 .filter { it.isFile && it.name.endsWith(".jar") && it.canonicalPath !in okhttpPathSet }
         val baseLibJars =
-            (sizeAndroidExtension.bootClasspath + otherRuntimeLibJars + compileLibJars)
+            (androidBootClasspathProvider.get() + otherRuntimeLibJars + compileLibJars)
                 .distinctBy { it.canonicalPath }
 
         fun compileStubJar(name: String, sources: Map<String, String>): File {
