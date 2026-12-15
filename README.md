@@ -46,6 +46,19 @@ AdShield.configure("https://example.ad-shield.io/config", kv);
 AdShield.measure(this);
 ```
 
+## SDK Size
+
+<!-- sdk-size:start -->
+| Host App Profile | Download Size | Install Size |
+| --- | ---: | ---: |
+| With OkHttp (typical Android app) | ~8 KB | ~15 KB |
+| Without OkHttp | ~120 KB | ~206 KB |
+
+- Measured for `v0.1.0` (`isMinifyEnabled = true`, release build). Pure bytecode: **0 KB** native `.so` libraries or assets.
+- **Download size** is the conservative `gzip` Google Play transfer estimate (modern Play Store Brotli delivery is typically smaller); **install size** is the uncompressed DEX footprint.
+- Measured via automated release R8 sizing; actual `.aab` delta in a full publisher app is typically slightly smaller due to shared DEX pools and host R8 optimization. If the host app does not already include OkHttp, this SDK adds `okhttp` and `okio` at runtime.
+<!-- sdk-size:end -->
+
 ## License
 
 Copyright (c) 2026-present Ad-Shield Inc. All rights reserved.
