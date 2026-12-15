@@ -75,3 +75,5 @@ mavenPublishing {
         }
     }
 }
+
+apply(from = "gradle/detection-size-check.gradle.kts")
