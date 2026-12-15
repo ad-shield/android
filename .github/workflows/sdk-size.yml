@@ -1,0 +1,250 @@
+name: Detection SDK Size
+
+on:
+  pull_request:
+    paths:
+      - 'adshield/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/sdk-size.yml'
+      - '.github/scripts/sdk-size/**'
+  push:
+    branches: [main]
+    paths:
+      - 'adshield/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/sdk-size.yml'
+      - '.github/scripts/sdk-size/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Measure Detection SDK Size
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head_tree: ${{ steps.tree.outputs.head_tree }}
+      base_tree: ${{ steps.tree.outputs.base_tree }}
+      same_sdk_tree: ${{ steps.tree.outputs.same_sdk_tree }}
+      head_sha: ${{ steps.tree.outputs.head_sha }}
+      base_sha: ${{ steps.tree.outputs.base_sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # fetch-depth: 2 provides HEAD^1 (exact PR merge base parent) on pull_request events.
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          fetch-tags: false
+
+      - name: Compute adshield git tree SHAs
+        id: tree
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          head_tree="$(git rev-parse HEAD:adshield 2>/dev/null || true)"
+          base_sha=""
+          base_tree=""
+          same_sdk_tree="false"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1 && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              base_sha="$(git rev-parse --verify HEAD^1)"
+            else
+              base_sha="${EVENT_BASE_SHA:-}"
+            fi
+            if [ -n "$base_sha" ] && git cat-file -e "${base_sha}:adshield" 2>/dev/null; then
+              base_tree="$(git rev-parse "${base_sha}:adshield" 2>/dev/null || true)"
+            fi
+            if [ -n "$head_tree" ] && [ -n "$base_tree" ] && [ "$head_tree" = "$base_tree" ]; then
+              same_sdk_tree="true"
+            fi
+          fi
+          {
+            echo "head_tree=${head_tree}"
+            echo "base_tree=${base_tree}"
+            echo "same_sdk_tree=${same_sdk_tree}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "base_sha=${base_sha}"
+          } >> "$GITHUB_OUTPUT"
+          echo "head_tree=${head_tree:-<none>} base_tree=${base_tree:-<none>} same_sdk_tree=${same_sdk_tree}"
+
+      - name: Run size-script unit tests
+        run: python3 -m unittest discover -s .github/scripts/sdk-size -p '*_test.py' -v
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure brotli is installed
+        run: |
+          set -euo pipefail
+          if ! command -v brotli >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends brotli
+          fi
+
+      - name: Measure Detection SDK size (Direct-R8)
+        id: measure
+        env:
+          MAIN_CACHE_DIR: ${{ runner.temp }}/detection-sdk-size-main-cache
+        run: |
+          set -euo pipefail
+          ./gradlew :adshield:measureDetectionSdkSize --build-cache --parallel --max-workers=4 --console=plain --stacktrace
+          mkdir -p "$MAIN_CACHE_DIR"
+          cp adshield/build/reports/detection-sdk-size.json "$MAIN_CACHE_DIR/detection-sdk-size.json"
+
+      - name: Save main baseline cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tree.outputs.head_tree != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/detection-sdk-size-main-cache
+          key: detection-sdk-size-main-${{ steps.tree.outputs.head_tree }}
+
+      - name: Upload Detection SDK size artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: detection-sdk-size
+          path: adshield/build/reports/detection-sdk-size.json
+          retention-days: 7
+          if-no-files-found: error
+
+  comment:
+    name: Detection SDK Size
+    needs: [measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout renderer script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts/sdk-size
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+          fetch-depth: 1
+          fetch-tags: false
+
+      - name: Download Detection SDK size artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: detection-sdk-size
+          path: ${{ runner.temp }}/detection-sdk-size-report
+
+      - name: Restore cached main baseline
+        if: needs.measure.outputs.same_sdk_tree != 'true' && needs.measure.outputs.base_tree != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/detection-sdk-size-main-cache
+          key: detection-sdk-size-main-${{ needs.measure.outputs.base_tree }}
+
+      - name: Render Detection SDK size report
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPORT_DIR: ${{ runner.temp }}/detection-sdk-size-report
+          MAIN_CACHE_FILE: ${{ runner.temp }}/detection-sdk-size-main-cache/detection-sdk-size.json
+          SAME_SDK_TREE: ${{ needs.measure.outputs.same_sdk_tree }}
+          HEAD_SHA: ${{ needs.measure.outputs.head_sha }}
+          BASE_SHA: ${{ needs.measure.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          args=(
+            --head-json "$REPORT_DIR/detection-sdk-size.json"
+            --head-sha "$HEAD_SHA"
+            --output-json "$REPORT_DIR/report.json"
+            --output-md "$REPORT_DIR/comment.md"
+          )
+          if [ "$SAME_SDK_TREE" = "true" ]; then
+            args+=(--same-sdk-tree --base-sha "$BASE_SHA")
+          elif [ -f "$MAIN_CACHE_FILE" ]; then
+            args+=(--base-json "$MAIN_CACHE_FILE" --base-sha "$BASE_SHA")
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--base-cache-miss)
+          fi
+          python3 -u .github/scripts/sdk-size/render_comment.py "${args[@]}"
+          cat "$REPORT_DIR/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rendered size report
+        uses: actions/upload-artifact@v4
+        with:
+          name: detection-sdk-size-report
+          path: |
+            ${{ runner.temp }}/detection-sdk-size-report/report.json
+            ${{ runner.temp }}/detection-sdk-size-report/comment.md
+          retention-days: 14
+
+      - name: Post or update sticky PR comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        env:
+          REPORT_MD_PATH: ${{ runner.temp }}/detection-sdk-size-report/comment.md
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- adshield-detection-sdk-size-report -->';
+            const body = fs.readFileSync(process.env.REPORT_MD_PATH, 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 }
+            );
+            const existing = comments.find(
+              (c) =>
+                c.user?.login === 'github-actions[bot]' &&
+                typeof c.body === 'string' &&
+                c.body.trimStart().startsWith(marker)
+            );
+
+            let res;
+            if (existing) {
+              res = await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated PR size comment: ${res.data.html_url}`);
+            } else {
+              res = await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+              core.info(`Created PR size comment: ${res.data.html_url}`);
+            }
