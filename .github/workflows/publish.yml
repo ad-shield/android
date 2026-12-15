@@ -14,8 +14,10 @@ jobs:
       contents: write
     steps:
       - name: Validate version format
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "${{ inputs.version }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Error: version must match vX.Y.Z (e.g. v0.0.13)"
             exit 1
           fi
@@ -27,27 +29,47 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Update version and create tag
+      - name: Measure Detection SDK size
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          SEMVER="${{ inputs.version }}"
-          SEMVER="${SEMVER#v}"
-          sed -i "s/adshield-android:[0-9]*\.[0-9]*\.[0-9]*/adshield-android:${SEMVER}/" README.md
+          set -euo pipefail
+          SEMVER="${INPUT_VERSION#v}"
+          ./gradlew :adshield:measureDetectionSdkSize -Pversion="${SEMVER}" --build-cache --parallel --max-workers=4
+
+      - name: Update README version and SDK size, and create tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          SEMVER="${INPUT_VERSION#v}"
+          sed -i "s/io\.ad-shield:adshield-android:[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*/io.ad-shield:adshield-android:${SEMVER}/" README.md
+          python3 .github/scripts/sdk-size/update_readme_size.py \
+            --metrics adshield/build/reports/detection-sdk-size.json \
+            --readme README.md \
+            --version "${SEMVER}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add README.md
-          git commit -m "docs: update README version to ${SEMVER}"
-          git tag "${{ inputs.version }}"
-          git push origin main "${{ inputs.version }}"
+          git commit -m "docs: update README version and SDK size to ${SEMVER}"
+          git tag "${INPUT_VERSION}"
+          git push origin main "${INPUT_VERSION}"
 
       - name: Publish to Maven Central
         run: |
-          SEMVER="${{ inputs.version }}"
-          SEMVER="${SEMVER#v}"
-          ./gradlew publishAllPublicationsToMavenCentralRepository -Pversion=${SEMVER}
+          set -euo pipefail
+          SEMVER="${INPUT_VERSION#v}"
+          ./gradlew publishAllPublicationsToMavenCentralRepository -Pversion="${SEMVER}"
         env:
+          INPUT_VERSION: ${{ inputs.version }}
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.GPG_SIGNING_KEY }}
